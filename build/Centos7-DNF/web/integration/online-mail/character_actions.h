@@ -31,6 +31,14 @@ static void (* volatile charac_clear_useless_effect)(void *, unsigned int) = (vo
 static void (* volatile charac_update_effect_item_info)(void *, unsigned int) = (void (*)(void *, unsigned int))(uintptr_t)0x08658d90;
 static void (* volatile charac_process_special_effect)(void *, unsigned int) = (void (*)(void *, unsigned int))(uintptr_t)0x08659b60;
 static unsigned char (* volatile charac_send_effect_item_info)(void *, unsigned int) = (unsigned char (*)(void *, unsigned int))(uintptr_t)0x08659366;
+static void (* volatile charac_packet_header)(void *, int, int) = (void (*)(void *, int, int))(uintptr_t)0x080cb8fc;
+static void (* volatile charac_packet_short)(void *, int) = (void (*)(void *, int))(uintptr_t)0x080d9ea4;
+static void (* volatile charac_packet_finalize)(void *, int) = (void (*)(void *, int))(uintptr_t)0x080cb958;
+static void (* volatile charac_set_trade_punish_type)(void *, int) = (void (*)(void *, int))(uintptr_t)0x08689890;
+static void (* volatile charac_del_trade_punish_type)(void *, int) = (void (*)(void *, int))(uintptr_t)0x086898c2;
+static int (* volatile charac_get_trade_punish_type)(void *) = (int (*)(void *))(uintptr_t)0x0868995a;
+static void (* volatile charac_set_trade_punish_over30)(void *, int) = (void (*)(void *, int))(uintptr_t)0x08689850;
+static void (* volatile charac_disconn_sig)(void *, int, int, int) = (void (*)(void *, int, int, int))(uintptr_t)0x086489f4;
 
 #define CHARAC_PVP_POINT_OFFSET 0x08
 #define CHARAC_PVP_GRADE_OFFSET 0x14
@@ -76,7 +84,11 @@ static int charac_supported(void) {
         {0x080cbc9eU, 32, 0xcc71a544U}, {0x0865ec0eU, 64, 0x8bd9e10cU},
         {0x08696a44U, 16, 0xee1d32b2U}, {0x08659ef4U, 32, 0x053cefffU},
         {0x08658d90U, 64, 0xfa2d0bdfU}, {0x08659b60U, 48, 0x3f225790U},
-        {0x08659366U, 64, 0xad73f32fU}
+        {0x08659366U, 64, 0xad73f32fU}, {0x080cb8fcU, 16, 0xdf6702cbU},
+        {0x080d9ea4U, 16, 0x887b3767U}, {0x080cb958U, 16, 0x0628c9beU},
+        {0x08689890U, 32, 0xaf96e135U}, {0x086898c2U, 32, 0x27c5b954U},
+        {0x0868995aU, 14, 0x3df92500U}, {0x08689850U, 32, 0x29c96fd8U},
+        {0x086489f4U, 32, 0x4d6dab73U}
     };
     unsigned int i, j;
     if (supported >= 0) return supported;
@@ -112,9 +124,10 @@ static int character_execute(const char *request, char *result, size_t capacity,
     if (!charac_u32(&cursor, &group) || group < 1 || group > 6) return -1;
     if (group != server_group) return 0;
     if (!charac_u32(&cursor, &account) || !account || account > 2147483647U
-        || !charac_u32(&cursor, &character) || !character || character > 2147483647U
+        || !charac_u32(&cursor, &character) || character > 2147483647U
         || !charac_u32(&cursor, &expiry)
-        || !charac_u32(&cursor, &action) || action > 4) return -1;
+        || !charac_u32(&cursor, &action) || action > 5) return -1;
+    if (!character && action != 5) return -1;
     if (action == 2 || action == 4) {
         unsigned int max_count = action == 2 ? CHARAC_MAX_ITEM_PAIRS : CHARAC_MAX_BUFFS;
         if (!charac_u32(&cursor, &count) || !count || count > max_count) return -1;
@@ -134,11 +147,37 @@ static int character_execute(const char *request, char *result, size_t capacity,
     if (action == 0 && (arg1 < 1 || arg1 > 200)) return -1;
     if (action == 1 && (arg1 > 37 || arg2 > 2147483647U)) return -1;
     if (action == 3 && (arg1 == 0 || arg1 > 2147483647U || arg2 != 0)) return -1;
+    if (action == 5 && (arg1 > 2 || (arg1 == 1 && arg2 == 0))) return -1;
 
     manager = charac_manager();
     if (!manager) return 0;
     user = charac_user(manager, account);
     if (!user) return 0;
+    if (action == 5) {
+        if (!apply) return snprintf(result, capacity, "ready\n");
+        if (arg1 == 0) {
+            int prev = charac_get_trade_punish_type(user);
+            charac_del_trade_punish_type(user, prev | 0xff);
+            charac_set_trade_punish_over30(user, 0);
+            if (prev & 0x20) {
+                unsigned int packet[16];
+                charac_packet_init(packet);
+                charac_packet_header(packet, 0, 0x13f);
+                charac_packet_short(packet, 2);
+                charac_packet_short(packet, 0x20);
+                charac_packet_finalize(packet, 1);
+                charac_packet_send(user, packet);
+                charac_packet_free(packet);
+            }
+            return snprintf(result, capacity, "punish-cleared %d\n", prev);
+        }
+        if (arg1 == 1) {
+            charac_set_trade_punish_type(user, (int)arg2);
+            return snprintf(result, capacity, "punish-set %u\n", arg2);
+        }
+        charac_disconn_sig(user, (int)(arg2 > 0 ? arg2 : 0x2e), 1, 0);
+        return snprintf(result, capacity, "kicked\n");
+    }
     if (charac_character(user) != character) return snprintf(result, capacity, "other-character\n");
     state = charac_get_state(user);
     if (state != 3 && state != 5) return snprintf(result, capacity, "not-ready\n");
@@ -248,7 +287,7 @@ static int character_execute(const char *request, char *result, size_t capacity,
         int gained;
         if (!inven) return snprintf(result, capacity, "not-ready\n");
         gained = charac_gain_money(inven, (int)arg1, 16, 1, 0);
-        charac_send_item_list(user, 1, 3, 0);
+        charac_send_item_list(user, 1, 0, 0);
         return snprintf(result, capacity, "gold %d\n", gained);
     }
 
